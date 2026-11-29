@@ -1,0 +1,115 @@
+name: SILVETON SAMPLER - 2.1.23 Android build
+
+# Upload the build-only ZIP to this isolated branch after this workflow is present.
+# No factory bank, bundled font files or private signing key in the public repository.
+on:
+  push:
+    branches: [sampler-2.1.23-geometry]
+    paths:
+      - SILVETON-SAMPLER-BUILD.zip
+
+permissions:
+  contents: read
+
+jobs:
+  sampler-android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and unpack sampler source
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '1676a3134078d79bd45d2748e69d5210ee9b5d35d5ce9bc7926884830567da2f  SILVETON-SAMPLER-BUILD.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import os
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          dest = Path(os.environ['RUNNER_TEMP']) / 'sampler-source'
+          dest.mkdir(parents=True, exist_ok=True)
+          with ZipFile('SILVETON-SAMPLER-BUILD.zip') as z:
+              for name in z.namelist():
+                  p = PurePosixPath(name)
+                  if p.is_absolute() or '..' in p.parts or '\\' in name:
+                      raise SystemExit('Unsafe ZIP path: ' + name)
+              if z.testzip() is not None:
+                  raise SystemExit('Corrupt source ZIP')
+              z.extractall(dest)
+          source = dest / 'silveton_pro_payload'
+          assert (source / 'CMakeLists.txt').is_file()
+          assert (source / 'android/app/build.gradle.kts').is_file()
+          assert not (source / 'resources/SILVETON_FACTORY.svbank').exists()
+          (source / 'resources/.build-placeholder').unlink(missing_ok=True)
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('SAMPLER_SOURCE=' + str(source) + '\n')
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install exact SDK and NDK versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - name: Build real ARM64 Android application (unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SAMPLER_SOURCE/android"
+          gradle --no-daemon --stacktrace :app:assembleRelease
+      - name: Verify binary and stage local finalization tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$SAMPLER_SOURCE/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          out="$RUNNER_TEMP/sampler-result"
+          mkdir -p "$out/build-tools"
+          test -s "$apk"
+          unzip -tq "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$out/BADGING.txt"
+          grep -F "package: name='com.silveton.sampler.test' versionCode='26' versionName='2.1.23-test'" "$out/BADGING.txt"
+          unzip -p "$apk" lib/arm64-v8a/libsilveton_sampler.so > "$RUNNER_TEMP/sampler.so"
+          test -s "$RUNNER_TEMP/sampler.so"
+          readelf -h "$RUNNER_TEMP/sampler.so" | tee "$out/ELF.txt"
+          grep -F 'AArch64' "$out/ELF.txt"
+          readelf -lW "$RUNNER_TEMP/sampler.so" | tee "$out/ELF-SEGMENTS.txt"
+          python3 - "$apk" "$RUNNER_TEMP/sampler.so" <<'PY'
+          import struct, sys
+          from zipfile import ZipFile
+          with ZipFile(sys.argv[1]) as z:
+              assert 'assets/SILVETON_FACTORY.svbank' not in z.namelist()
+              assert [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')] == ['lib/arm64-v8a/libsilveton_sampler.so']
+          with open(sys.argv[2], 'rb') as f:
+              h = f.read(64)
+              assert h[:5] == b'\x7fELF\x02' and h[5] == 1
+              phoff = struct.unpack_from('<Q', h, 32)[0]
+              entsize, count = struct.unpack_from('<HH', h, 54)
+              f.seek(phoff)
+              for _ in range(count):
+                  p = f.read(entsize)
+                  if struct.unpack_from('<I', p)[0] == 1:
+                      assert struct.unpack_from('<Q', p, 48)[0] >= 16384, 'PT_LOAD alignment below 16 KiB'
+          PY
+          cp "$apk" "$out/SILVETON-2.1.23-UNSIGNED.apk"
+          cp -a "$tools/zipalign" "$tools/apksigner" "$tools/aapt" "$out/build-tools/"
+          cp -a "$tools/lib" "$out/build-tools/"
+          if [ -d "$tools/lib64" ]; then cp -a "$tools/lib64" "$out/build-tools/"; fi
+          sha256sum "$out/SILVETON-2.1.23-UNSIGNED.apk" > "$out/SHA256.txt"
+          printf '%s\n' 'Unsigned build-only APK. DO NOT INSTALL. Restore the original factory bank AND bundled fonts, then sign with the existing private TEST key locally.' > "$out/README.txt"
+          tar -czf "$RUNNER_TEMP/SILVETON-2.1.23-BUILD-RESULT.tar.gz" -C "$out" .
+      - name: Upload verified build result (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-2.1.23-BUILD-RESULT
+          path: ${{ runner.temp }}/SILVETON-2.1.23-BUILD-RESULT.tar.gz
+          if-no-files-found: error
+          retention-days: 3

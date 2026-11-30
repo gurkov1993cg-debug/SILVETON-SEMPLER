@@ -1,49 +1,129 @@
-name: SILVETON SAMPLER - 2.1.23 Android build
+name: SILVETON SAMPLER - signed APK release
 
-# Upload the build-only ZIP to this isolated branch after this workflow is present.
-# No factory bank, bundled font files or private signing key in the public repository.
+# A successful run must publish a complete, signed APK, never an unsigned archive.
+# Source-only ZIPs obtain their factory assets from a private release.
+# Never commit the signing keystore or passwords to this repository.
 on:
   push:
     branches: [sampler-2.1.23-geometry]
     paths:
       - SILVETON-SAMPLER-BUILD.zip
+  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: silveton-sampler-test-release
+  cancel-in-progress: false
 
 jobs:
-  sampler-android:
+  android:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify and unpack sampler source
+      - name: Checkout current source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check release prerequisites
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.SILVETON_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.SILVETON_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SILVETON_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SILVETON_KEY_PASSWORD }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          PUBLIC_OK: ${{ vars.SILVETON_ALLOW_PUBLIC_APK }}
+        run: |
+          set -euo pipefail
+          for n in STORE_B64 STORE_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!n}" ]; then
+              echo "::error::Configure the SILVETON signing secrets in Settings > Secrets and variables > Actions."
+              exit 1
+            fi
+          done
+          if [ "$REPO_PRIVATE" != true ] && [ "$PUBLIC_OK" != yes ]; then
+            echo "::error::This repository is public. Make it private, or set SILVETON_ALLOW_PUBLIC_APK=yes only when you have redistribution rights for every bundled asset."
+            exit 1
+          fi
+
+      - name: Extract the uploaded source ZIP
         shell: bash
         run: |
           set -euo pipefail
-          echo '1676a3134078d79bd45d2748e69d5210ee9b5d35d5ce9bc7926884830567da2f  SILVETON-SAMPLER-BUILD.zip' | sha256sum -c -
           python3 - <<'PY'
-          import os
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
+          import os
           dest = Path(os.environ['RUNNER_TEMP']) / 'sampler-source'
           dest.mkdir(parents=True, exist_ok=True)
           with ZipFile('SILVETON-SAMPLER-BUILD.zip') as z:
-              for name in z.namelist():
-                  p = PurePosixPath(name)
-                  if p.is_absolute() or '..' in p.parts or '\\' in name:
-                      raise SystemExit('Unsafe ZIP path: ' + name)
+              for item in z.infolist():
+                  p = PurePosixPath(item.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in item.filename or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit('Unsafe source ZIP entry')
               if z.testzip() is not None:
                   raise SystemExit('Corrupt source ZIP')
               z.extractall(dest)
-          source = dest / 'silveton_pro_payload'
-          assert (source / 'CMakeLists.txt').is_file()
-          assert (source / 'android/app/build.gradle.kts').is_file()
-          assert not (source / 'resources/SILVETON_FACTORY.svbank').exists()
-          (source / 'resources/.build-placeholder').unlink(missing_ok=True)
+          project = dest / 'silveton_pro_payload'
+          assert (project / 'CMakeLists.txt').is_file()
+          assert (project / 'android/app/build.gradle.kts').is_file()
+          assert (project / 'android/settings.gradle.kts').is_file()
+          (project / 'resources/.build-placeholder').unlink(missing_ok=True)
           with open(os.environ['GITHUB_ENV'], 'a') as f:
-              f.write('SAMPLER_SOURCE=' + str(source) + '\n')
+              f.write('SAMPLER_SOURCE=' + str(project) + '\n')
           PY
+
+      - name: Restore original factory bank and fonts from private storage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SILVETON_RESOURCE_TOKEN }}
+          RESOURCE_REPO: ${{ vars.SILVETON_RESOURCE_REPO }}
+        run: |
+          set -euo pipefail
+          resources="$SAMPLER_SOURCE/resources"
+          if [ ! -s "$resources/SILVETON_FACTORY.svbank" ] || [ ! -s "$resources/fonts/Roboto-Regular.ttf" ]; then
+            if [ -z "$GH_TOKEN" ] || [ -z "$RESOURCE_REPO" ]; then
+              echo "::error::Factory bank/fonts missing. Configure SILVETON_RESOURCE_REPO and SILVETON_RESOURCE_TOKEN for the private assets release."
+              exit 1
+            fi
+            [ "$(gh repo view "$RESOURCE_REPO" --json isPrivate --jq .isPrivate)" = true ] || {
+              echo "::error::Factory resource repository must be private."
+              exit 1
+            }
+            mkdir -p "$RUNNER_TEMP/sampler-assets"
+            gh release download sampler-resources-v1 --repo "$RESOURCE_REPO" \
+              --pattern SILVETON-RESOURCES.apk --dir "$RUNNER_TEMP/sampler-assets"
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+          target = Path(os.environ['SAMPLER_SOURCE']) / 'resources'
+          names = ['SILVETON_FACTORY.svbank', 'fonts/DejaVuSans-Bold.ttf',
+                   'fonts/DejaVuSans.ttf', 'fonts/DejaVuSansMono-Bold.ttf',
+                   'fonts/DejaVuSansMono.ttf', 'fonts/Roboto-Bold.ttf',
+                   'fonts/Roboto-Regular.ttf']
+          from shutil import copyfileobj
+          with ZipFile(Path(os.environ['RUNNER_TEMP']) / 'sampler-assets/SILVETON-RESOURCES.apk') as z:
+              for name in names:
+                  out = target / name
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open('assets/' + name) as src, out.open('wb') as dst:
+                      copyfileobj(src, dst)
+          PY
+          fi
+          cd "$resources"
+          sha256sum -c <<'HASHES'
+          f83ac13020fef5c6ae74ec3d313b5be90eebb7cd245cefc2b077d1738789ef77  SILVETON_FACTORY.svbank
+          c1647df0a82d4c803c1571530f087aedd40cd6753c94f20e653dc06582493dc5  fonts/DejaVuSans-Bold.ttf
+          7a7504bdf5d10de652c05e7b811c7aecf700c397e705983f9afd93d39814f0c5  fonts/DejaVuSans.ttf
+          3a3c502eeff669a231549e80df9f7c49de109bafe303170409e905d0b31a38fe  fonts/DejaVuSansMono-Bold.ttf
+          c805f9436dbc268644c1d9584f01a601a653e028e08fd74b9b949f6cf8304d88  fonts/DejaVuSansMono.ttf
+          61f89f8db49261c2f6106e8dccc35df7b2f7ed909020db40a3fc905e95f99334  fonts/Roboto-Bold.ttf
+          56a45233d29f11b4dfb86d248e921939d115778f87325e7ae8cc108383d6664d  fonts/Roboto-Regular.ttf
+          HASHES
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -54,62 +134,105 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Install exact SDK and NDK versions
+      - name: Install Android toolchain
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
-      - name: Build real ARM64 Android application (unsigned)
+      - name: Compile complete Android ARM64 APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$SAMPLER_SOURCE/android"
           gradle --no-daemon --stacktrace :app:assembleRelease
-      - name: Verify binary and stage local finalization tools
+
+      - name: Align and sign with the existing SILVETON TEST key
+        shell: bash
+        env:
+          STORE_B64: ${{ secrets.SILVETON_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.SILVETON_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SILVETON_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SILVETON_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/silveton-keystore.XXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$STORE_B64" | base64 --decode > "$key"
+          apk="$SAMPLER_SOURCE/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          out="$RUNNER_TEMP/silveton-release"
+          mkdir -p "$out"
+          test -s "$apk"
+          "$bt/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/silveton-aligned.apk"
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS \
+            --out "$out/SILVETON-SAMPLER-SM-X130.apk" "$RUNNER_TEMP/silveton-aligned.apk"
+
+      - name: Verify the final installable APK
         shell: bash
         run: |
           set -euo pipefail
-          apk="$SAMPLER_SOURCE/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          out="$RUNNER_TEMP/sampler-result"
-          mkdir -p "$out/build-tools"
+          out="$RUNNER_TEMP/silveton-release"
+          apk="$out/SILVETON-SAMPLER-SM-X130.apk"
+          bt="$ANDROID_HOME/build-tools/35.0.0"
           test -s "$apk"
           unzip -tq "$apk"
-          "$tools/aapt" dump badging "$apk" | tee "$out/BADGING.txt"
-          grep -F "package: name='com.silveton.sampler.test' versionCode='26' versionName='2.1.23-test'" "$out/BADGING.txt"
-          unzip -p "$apk" lib/arm64-v8a/libsilveton_sampler.so > "$RUNNER_TEMP/sampler.so"
-          test -s "$RUNNER_TEMP/sampler.so"
-          readelf -h "$RUNNER_TEMP/sampler.so" | tee "$out/ELF.txt"
-          grep -F 'AArch64' "$out/ELF.txt"
-          readelf -lW "$RUNNER_TEMP/sampler.so" | tee "$out/ELF-SEGMENTS.txt"
-          python3 - "$apk" "$RUNNER_TEMP/sampler.so" <<'PY'
-          import struct, sys
-          from zipfile import ZipFile
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" > "$out/SIGNATURE.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 2dde42a64eeab2dd62a2d5adee0653dc9175584f8bf2e3bb4618a53f256cb702' "$out/SIGNATURE.txt"
+          "$bt/aapt" dump badging "$apk" > "$out/BADGING.txt"
+          grep -F "package: name='com.silveton.sampler.test'" "$out/BADGING.txt"
+          grep -F "native-code: 'arm64-v8a'" "$out/BADGING.txt"
+          python3 - "$apk" <<'PY'
+          import hashlib, os, struct, sys
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_STORED
+          root = Path(os.environ['SAMPLER_SOURCE']) / 'resources'
+          names = ['SILVETON_FACTORY.svbank', 'fonts/DejaVuSans-Bold.ttf',
+                   'fonts/DejaVuSans.ttf', 'fonts/DejaVuSansMono-Bold.ttf',
+                   'fonts/DejaVuSansMono.ttf', 'fonts/Roboto-Bold.ttf',
+                   'fonts/Roboto-Regular.ttf']
+          def digest(f):
+              h = hashlib.sha256()
+              for chunk in iter(lambda: f.read(1024*1024), b''):
+                  h.update(chunk)
+              return h.digest()
           with ZipFile(sys.argv[1]) as z:
-              assert 'assets/SILVETON_FACTORY.svbank' not in z.namelist()
-              assert [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')] == ['lib/arm64-v8a/libsilveton_sampler.so']
-          with open(sys.argv[2], 'rb') as f:
-              h = f.read(64)
-              assert h[:5] == b'\x7fELF\x02' and h[5] == 1
-              phoff = struct.unpack_from('<Q', h, 32)[0]
-              entsize, count = struct.unpack_from('<HH', h, 54)
-              f.seek(phoff)
-              for _ in range(count):
-                  p = f.read(entsize)
-                  if struct.unpack_from('<I', p)[0] == 1:
-                      assert struct.unpack_from('<Q', p, 48)[0] >= 16384, 'PT_LOAD alignment below 16 KiB'
+              assert z.getinfo('assets/SILVETON_FACTORY.svbank').compress_type == ZIP_STORED
+              for name in names:
+                  with z.open('assets/' + name) as a, (root / name).open('rb') as b:
+                      assert digest(a) == digest(b), name
+              lib = 'lib/arm64-v8a/libsilveton_sampler.so'
+              assert [n for n in z.namelist() if n.startswith('lib/') and n.endswith('.so')] == [lib]
+              elf = z.read(lib)
+              assert elf[:6] == b'\x7fELF\x02\x01'
+              assert struct.unpack_from('<H', elf, 18)[0] == 183
+              offset = struct.unpack_from('<Q', elf, 32)[0]
+              size, count = struct.unpack_from('<HH', elf, 54)
+              loads = 0
+              for i in range(count):
+                  p = offset + size * i
+                  if struct.unpack_from('<I', elf, p)[0] == 1:
+                      loads += 1
+                      assert struct.unpack_from('<Q', elf, p + 48)[0] >= 16384
+              assert loads > 0
           PY
-          cp "$apk" "$out/SILVETON-2.1.23-UNSIGNED.apk"
-          cp -a "$tools/zipalign" "$tools/apksigner" "$tools/aapt" "$out/build-tools/"
-          cp -a "$tools/lib" "$out/build-tools/"
-          if [ -d "$tools/lib64" ]; then cp -a "$tools/lib64" "$out/build-tools/"; fi
-          sha256sum "$out/SILVETON-2.1.23-UNSIGNED.apk" > "$out/SHA256.txt"
-          printf '%s\n' 'Unsigned build-only APK. DO NOT INSTALL. Restore the original factory bank AND bundled fonts, then sign with the existing private TEST key locally.' > "$out/README.txt"
-          tar -czf "$RUNNER_TEMP/SILVETON-2.1.23-BUILD-RESULT.tar.gz" -C "$out" .
-      - name: Upload verified build result (not a public release)
-        uses: actions/upload-artifact@v4
-        with:
-          name: SILVETON-2.1.23-BUILD-RESULT
-          path: ${{ runner.temp }}/SILVETON-2.1.23-BUILD-RESULT.tar.gz
-          if-no-files-found: error
-          retention-days: 3
+          cd "$out"
+          sha256sum SILVETON-SAMPLER-SM-X130.apk > SHA256.txt
+
+      - name: Publish direct APK download (no ZIP)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/silveton-release"
+          tag="sampler-test-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" "$out/SILVETON-SAMPLER-SM-X130.apk" "$out/SHA256.txt" \
+            --target "$GITHUB_SHA" \
+            --title "SILVETON TEST - build $GITHUB_RUN_NUMBER" \
+            --notes "Complete ARM64 APK with original factory resources, verified signature and 16 KiB alignment. Run $GITHUB_RUN_ID." --latest
+          gh release view "$tag" --json assets --jq '.assets[] | select(.name == "SILVETON-SAMPLER-SM-X130.apk") | .name' | grep -Fx SILVETON-SAMPLER-SM-X130.apk
+          printf '## Ready APK\n[Download SILVETON APK](https://github.com/%s/releases/download/%s/SILVETON-SAMPLER-SM-X130.apk)\n' "$GH_REPO" "$tag" >> "$GITHUB_STEP_SUMMARY"

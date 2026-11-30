@@ -1,0 +1,80 @@
+name: SILVETON MOSS 0.2.0 APK
+on:
+  push:
+    branches: [moss-0.2.0-build]
+    paths:
+      - 'SILVETON-MOSS-0.2.0-SOURCE.zip'
+      - '.github/workflows/build-moss.yml'
+permissions:
+  contents: read
+concurrency:
+  group: silveton-moss-020
+  cancel-in-progress: true
+jobs:
+  android:
+    if: ${{ github.ref == 'refs/heads/moss-0.2.0-build' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract exact MOSS source
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'dfbc178c52ffc5e9d026947ffbdd1aad970506503fdaff4cf40ddb0a49092ff6  SILVETON-MOSS-0.2.0-SOURCE.zip' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          with ZipFile('SILVETON-MOSS-0.2.0-SOURCE.zip') as archive:
+              for entry in archive.namelist():
+                  p = PurePosixPath(entry)
+                  if p.is_absolute() or '..' in p.parts or '\\' in entry:
+                      raise SystemExit('Unsafe archive entry')
+              if archive.testzip() is not None:
+                  raise SystemExit('Corrupt archive')
+              archive.extractall('_moss_source')
+          src = Path('_moss_source/SILVETON-MOSS-0.2.0')
+          assert (src / 'CMakeLists.txt').is_file()
+          assert (src / 'android/app/build.gradle.kts').is_file()
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android toolchain
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build signed ARM64 test APK
+        run: gradle -p _moss_source/SILVETON-MOSS-0.2.0/android --no-daemon --stacktrace :app:assembleDebug
+      - name: Verify and stage APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK='_moss_source/SILVETON-MOSS-0.2.0/android/app/build/outputs/apk/debug/app-debug.apk'
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          test -s "$APK"
+          mkdir -p dist
+          cp "$APK" dist/SILVETON-MOSS-0.2.0.apk
+          "$TOOLS/apksigner" verify --verbose --print-certs dist/SILVETON-MOSS-0.2.0.apk
+          "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss' versionCode='2' versionName='0.2.0'" dist/APK-info.txt
+          unzip -Z1 "$APK" | grep -E '^lib/arm64-v8a/[^/]+\.so$' > dist/native-libs.txt
+          (cd dist && sha256sum SILVETON-MOSS-0.2.0.apk > SHA256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-MOSS-0.2.0-APK
+          path: dist/
+          if-no-files-found: error
+      - name: Publish standalone test APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="silveton-moss-0.2.0-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.2.0.apk dist/SHA256.txt --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.2.0 test APK' --prerelease --notes 'Standalone ARM64 debug-signed test build. Signature and package verified by CI. Real tablet testing still required.'

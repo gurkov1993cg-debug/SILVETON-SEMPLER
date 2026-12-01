@@ -1,4 +1,4 @@
-name: SILVETON SAMPLER - signed APK release
+name: SILVETON SAMPLER - 2.1.24 TEST - signed APK release
 
 # A successful run must publish a complete, signed APK, never an unsigned archive.
 # Source-only ZIPs obtain their factory assets from a private release.
@@ -8,6 +8,8 @@ on:
     branches: [sampler-2.1.23-geometry]
     paths:
       - SILVETON-SAMPLER-BUILD.zip
+      - '.ci/revision-2.1.24.patch.gz'
+      - '.github/workflows/SILVETON-SAMPLER.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Check release prerequisites
+        id: preflight
+        continue-on-error: true
         shell: bash
         env:
           STORE_B64: ${{ secrets.SILVETON_KEYSTORE_B64 }}
@@ -48,14 +52,18 @@ jobs:
             exit 1
           fi
 
-      - name: Extract the uploaded source ZIP
+      - name: Extract and verify the exact revised 2.1.24 source
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
-          import os
+          import os, hashlib, gzip, subprocess
+          archive = Path('SILVETON-SAMPLER-BUILD.zip')
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == '1676a3134078d79bd45d2748e69d5210ee9b5d35d5ce9bc7926884830567da2f', 'Unexpected base archive'
+          compressed = Path('.ci/revision-2.1.24.patch.gz').read_bytes()
+          assert hashlib.sha256(compressed).hexdigest() == '38cd706a6974c41e44c0c460c2f7ecba16a8415886d1222ab42207935687fc71', 'Unexpected patch'
           dest = Path(os.environ['RUNNER_TEMP']) / 'sampler-source'
           dest.mkdir(parents=True, exist_ok=True)
           with ZipFile('SILVETON-SAMPLER-BUILD.zip') as z:
@@ -66,6 +74,14 @@ jobs:
               if z.testzip() is not None:
                   raise SystemExit('Corrupt source ZIP')
               z.extractall(dest)
+          patch = Path(os.environ['RUNNER_TEMP']) / 'revision-2.1.24.patch'
+          patch.write_bytes(gzip.decompress(compressed))
+          subprocess.run(['git', 'apply', '--check', str(patch)], cwd=dest, check=True)
+          subprocess.run(['git', 'apply', str(patch)], cwd=dest, check=True)
+          files = sorted((p for p in dest.rglob('*') if p.is_file()), key=lambda p:p.relative_to(dest).as_posix())
+          manifest = ''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.relative_to(dest).as_posix() + '\n' for p in files)
+          assert len(files) == 219 and hashlib.sha256(manifest.encode()).hexdigest() == 'aa82afcceabeafd54110f4c9529caa6155713837e49bff2af99b4a6344d509e0', 'Revised source does not match the reviewed files'
+          print('Verified revised source: 219 exact files; 2.1.24-test')
           project = dest / 'silveton_pro_payload'
           assert (project / 'CMakeLists.txt').is_file()
           assert (project / 'android/app/build.gradle.kts').is_file()
@@ -76,6 +92,9 @@ jobs:
           PY
 
       - name: Restore original factory bank and fonts from private storage
+        id: resources
+        if: steps.preflight.outcome == 'success'
+        continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SILVETON_RESOURCE_TOKEN }}
@@ -139,12 +158,38 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
-      - name: Compile complete Android ARM64 APK
+      - name: Compile revised Android ARM64 APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$SAMPLER_SOURCE/android"
           gradle --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify the newly compiled binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="$SAMPLER_SOURCE/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$apk"
+          unzip -tq "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/sampler-badging.txt"
+          grep -F "package: name='com.silveton.sampler.test' versionCode='27' versionName='2.1.24-test'" "$RUNNER_TEMP/sampler-badging.txt"
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/sampler-badging.txt"
+          unzip -p "$apk" lib/arm64-v8a/libsilveton_sampler.so > "$RUNNER_TEMP/sampler-2.1.24.so"
+          test -s "$RUNNER_TEMP/sampler-2.1.24.so"
+          readelf -h "$RUNNER_TEMP/sampler-2.1.24.so" | grep -F AArch64
+
+      - name: Require complete release prerequisites
+        shell: bash
+        env:
+          PREFLIGHT: ${{ steps.preflight.outcome }}
+          RESOURCES: ${{ steps.resources.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$PREFLIGHT" != success ] || [ "$RESOURCES" != success ]; then
+            echo "::error::Android compilation passed, but complete APK release is blocked by missing signing or original factory resources. No installable APK will be published."
+            exit 1
+          fi
 
       - name: Align and sign with the existing SILVETON TEST key
         shell: bash
@@ -182,7 +227,7 @@ jobs:
           "$bt/apksigner" verify --verbose --print-certs "$apk" > "$out/SIGNATURE.txt"
           grep -Fx 'Signer #1 certificate SHA-256 digest: 2dde42a64eeab2dd62a2d5adee0653dc9175584f8bf2e3bb4618a53f256cb702' "$out/SIGNATURE.txt"
           "$bt/aapt" dump badging "$apk" > "$out/BADGING.txt"
-          grep -F "package: name='com.silveton.sampler.test'" "$out/BADGING.txt"
+          grep -F "package: name='com.silveton.sampler.test' versionCode='27' versionName='2.1.24-test'" "$out/BADGING.txt"
           grep -F "native-code: 'arm64-v8a'" "$out/BADGING.txt"
           python3 - "$apk" <<'PY'
           import hashlib, os, struct, sys
@@ -232,7 +277,17 @@ jobs:
           tag="sampler-test-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release create "$tag" "$out/SILVETON-SAMPLER-SM-X130.apk" "$out/SHA256.txt" \
             --target "$GITHUB_SHA" \
-            --title "SILVETON TEST - build $GITHUB_RUN_NUMBER" \
+            --title "SILVETON 2.1.24 TEST - build $GITHUB_RUN_NUMBER" \
             --notes "Complete ARM64 APK with original factory resources, verified signature and 16 KiB alignment. Run $GITHUB_RUN_ID." --latest
           gh release view "$tag" --json assets --jq '.assets[] | select(.name == "SILVETON-SAMPLER-SM-X130.apk") | .name' | grep -Fx SILVETON-SAMPLER-SM-X130.apk
           printf '## Ready APK\n[Download SILVETON APK](https://github.com/%s/releases/download/%s/SILVETON-SAMPLER-SM-X130.apk)\n' "$GH_REPO" "$tag" >> "$GITHUB_STEP_SUMMARY"
+
+      # Diagnostic artifact is not a release and must never be offered as a finished APK.
+      - name: Preserve compiled binary only if release failed
+        if: failure() && env.SAMPLER_SOURCE != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-2.1.24-UNSIGNED-DIAGNOSTIC-NOT-FOR-INSTALLATION
+          path: ${{ env.SAMPLER_SOURCE }}/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: ignore
+          retention-days: 3
